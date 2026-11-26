@@ -42,6 +42,9 @@ match:
 session:
   secret: "unit-secret"
   token_ttl: 45m
+storage:
+  driver: "sqlite"
+  sqlite_path: "custom/results.db"
 `)
 
 	cfg, err := Load(path)
@@ -87,6 +90,12 @@ session:
 	wantRoomSizes := []int{2, 4, 8}
 	if !reflect.DeepEqual(cfg.Match.RoomSizes, wantRoomSizes) {
 		t.Errorf("Match.RoomSizes = %v, want %v", cfg.Match.RoomSizes, wantRoomSizes)
+	}
+	if cfg.Storage.Driver != "sqlite" {
+		t.Errorf("Storage.Driver = %q, want sqlite", cfg.Storage.Driver)
+	}
+	if cfg.Storage.SQLitePath != "custom/results.db" {
+		t.Errorf("Storage.SQLitePath = %q, want custom/results.db", cfg.Storage.SQLitePath)
 	}
 }
 
@@ -138,6 +147,12 @@ func TestLoadAppliesDefaultsForMissingFields(t *testing.T) {
 	if !reflect.DeepEqual(cfg.Match.RoomSizes, wantRoomSizes) {
 		t.Errorf("Match.RoomSizes = %v, want %v", cfg.Match.RoomSizes, wantRoomSizes)
 	}
+	if cfg.Storage.Driver != "sqlite" {
+		t.Errorf("Storage.Driver = %q, want sqlite", cfg.Storage.Driver)
+	}
+	if cfg.Storage.SQLitePath != "data/game-results.db" {
+		t.Errorf("Storage.SQLitePath = %q, want data/game-results.db", cfg.Storage.SQLitePath)
+	}
 }
 
 // TestLoadErrors 错误路径：缺文件、YAML 语法错、配置值非法，都必须报错而不是悄悄用错误的值
@@ -173,6 +188,8 @@ func TestLoadErrors(t *testing.T) {
 		{"zero rank widen interval", "match:\n  rank_widen_interval: 0s\n", "match.rank_widen_interval"},
 		{"empty room sizes", "match:\n  room_sizes: []\n", "match.room_sizes"},
 		{"invalid room size", "match:\n  room_sizes: [2, 0]\n", "match.room_sizes"},
+		{"unsupported storage driver", "storage:\n  driver: mysql\n", "storage.driver"},
+		{"empty sqlite path", "storage:\n  sqlite_path: \"\"\n", "storage.sqlite_path"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -183,6 +183,52 @@ func (p *fakeSendPeer) Kinds() []int {
 	return append([]int(nil), p.kinds...)
 }
 
+// fakeResultStore 是测试用战绩存储，记录 Save 调用但不依赖真实 SQLite 文件。
+type fakeResultStore struct {
+	mu      sync.Mutex            // 保护 results 的并发读写
+	results []protocol.GameResult // 已保存的战绩列表
+}
+
+// Save 记录一条战绩。
+func (s *fakeResultStore) Save(_ context.Context, result protocol.GameResult) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.results = append(s.results, result)
+	return nil
+}
+
+// Get 在假存储中按 requestID 查询战绩。
+func (s *fakeResultStore) Get(_ context.Context, requestID string) (protocol.GameResult, error) {
+	for _, result := range s.Saved() {
+		if result.RequestID == requestID {
+			return result, nil
+		}
+	}
+	return protocol.GameResult{}, nil
+}
+
+// ListByRoom 在假存储中按房间筛选战绩。
+func (s *fakeResultStore) ListByRoom(_ context.Context, roomID string) ([]protocol.GameResult, error) {
+	matched := make([]protocol.GameResult, 0)
+	// 先取快照再筛选，避免在锁内做无关遍历。
+	for _, result := range s.Saved() {
+		if result.RoomID == roomID {
+			matched = append(matched, result)
+		}
+	}
+	return matched, nil
+}
+
+// Close 兼容 Store 接口，假存储无需释放资源。
+func (s *fakeResultStore) Close() error { return nil }
+
+// Saved 返回已保存战绩的副本，供测试安全读取。
+func (s *fakeResultStore) Saved() []protocol.GameResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]protocol.GameResult(nil), s.results...)
+}
+
 func TestOnMatchedAssignsRoomAndSendsMessages(t *testing.T) {
 	m, err := lobby.NewManager(4)
 	if err != nil {
@@ -208,7 +254,7 @@ func TestOnMatchedAssignsRoomAndSendsMessages(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	result := match.Result{MatchID: "match-1", PlayerIDs: []string{"p1", "p2"}}
-	if err := onMatched(ctx, m, registry, rooms, 20)(result); err != nil {
+	if err := onMatched(ctx, m, registry, rooms, &fakeResultStore{}, 20)(result); err != nil {
 		t.Fatalf("onMatched() error = %v", err)
 	}
 	created, ok := rooms.Get("room-match-1")
@@ -263,7 +309,7 @@ func TestOnMatchedRejectsInvalidState(t *testing.T) {
 		t.Fatalf("registry.Add(p1): %v", err)
 	}
 	result := match.Result{MatchID: "match-1", PlayerIDs: []string{"p1"}}
-	if err := onMatched(context.Background(), m, registry, room.NewManager(), 20)(result); err == nil {
+	if err := onMatched(context.Background(), m, registry, room.NewManager(), &fakeResultStore{}, 20)(result); err == nil {
 		t.Fatal("onMatched() error = nil, want invalid transition error")
 	}
 }
@@ -284,7 +330,7 @@ func TestOnMatchedRejectsDuplicateRoom(t *testing.T) {
 		t.Fatalf("pre-create room: %v", err)
 	}
 	result := match.Result{MatchID: "match-1", PlayerIDs: []string{"p1"}}
-	if err := onMatched(context.Background(), m, ws.NewRegistry(), rooms, 20)(result); err == nil {
+	if err := onMatched(context.Background(), m, ws.NewRegistry(), rooms, &fakeResultStore{}, 20)(result); err == nil {
 		t.Fatal("onMatched() error = nil, want duplicate room error")
 	}
 }
@@ -304,7 +350,7 @@ func TestOnMatchedStartsRoomTicker(t *testing.T) {
 	defer cancel()
 	rooms := room.NewManager()
 	result := match.Result{MatchID: "match-1", PlayerIDs: []string{"p1"}}
-	if err := onMatched(ctx, m, ws.NewRegistry(), rooms, 1000)(result); err != nil {
+	if err := onMatched(ctx, m, ws.NewRegistry(), rooms, &fakeResultStore{}, 1000)(result); err != nil {
 		t.Fatalf("onMatched() error = %v", err)
 	}
 	created, ok := rooms.Get("room-match-1")
@@ -336,7 +382,7 @@ func TestOnMatchedRejectsNonPositiveTickHz(t *testing.T) {
 	}
 	rooms := room.NewManager()
 	result := match.Result{MatchID: "match-1", PlayerIDs: []string{"p1"}}
-	if err := onMatched(context.Background(), m, ws.NewRegistry(), rooms, 0)(result); err == nil {
+	if err := onMatched(context.Background(), m, ws.NewRegistry(), rooms, &fakeResultStore{}, 0)(result); err == nil {
 		t.Fatal("onMatched() error = nil, want invalid tickHz error")
 	}
 	if _, ok := rooms.Get("room-match-1"); ok {
@@ -368,7 +414,7 @@ func TestOnMatchedBroadcastsSnapshot(t *testing.T) {
 	defer cancel()
 	rooms := room.NewManager()
 	result := match.Result{MatchID: "match-1", PlayerIDs: []string{"p1", "p2"}}
-	if err := onMatched(ctx, m, registry, rooms, 1000)(result); err != nil {
+	if err := onMatched(ctx, m, registry, rooms, &fakeResultStore{}, 1000)(result); err != nil {
 		t.Fatalf("onMatched() error = %v", err)
 	}
 
@@ -391,6 +437,93 @@ func TestOnMatchedBroadcastsSnapshot(t *testing.T) {
 		snap, ok := msg.(*protocol.Snapshot)
 		if !ok || snap.RoomID != "room-match-1" || snap.Tick < 1 || len(snap.Players) != 2 {
 			t.Fatalf("Snapshot[%s] = %+v, want room-match-1 tick>=1 with 2 players", id, msg)
+		}
+	}
+}
+
+// findGameResult 在已收到帧中查找结算消息，找不到返回 nil。
+func findGameResult(t *testing.T, frames [][]byte) *protocol.GameResult {
+	t.Helper()
+	for _, frame := range frames {
+		msg, err := protocol.Decode(frame)
+		if err != nil {
+			t.Fatalf("decode frame: %v", err)
+		}
+		if result, ok := msg.(*protocol.GameResult); ok {
+			return result
+		}
+	}
+	return nil
+}
+
+func TestOnMatchedPersistsBroadcastsAndSettles(t *testing.T) {
+	m, err := lobby.NewManager(2)
+	if err != nil {
+		t.Fatalf("lobby.NewManager() error = %v", err)
+	}
+	registry := ws.NewRegistry()
+	rooms := room.NewManager()
+	store := &fakeResultStore{}
+	peers := make(map[string]*fakeSendPeer)
+	for _, id := range []string{"p1", "p2"} {
+		if err := m.Login(id); err != nil {
+			t.Fatalf("Login(%s): %v", id, err)
+		}
+		if err := m.EnterMatching(id); err != nil {
+			t.Fatalf("EnterMatching(%s): %v", id, err)
+		}
+		peer := &fakeSendPeer{id: id}
+		if err := registry.Add(peer); err != nil {
+			t.Fatalf("registry.Add(%s): %v", id, err)
+		}
+		peers[id] = peer
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := match.Result{MatchID: "match-1", PlayerIDs: []string{"p1", "p2"}}
+	if err := onMatched(ctx, m, registry, rooms, store, 100)(result); err != nil {
+		t.Fatalf("onMatched() error = %v", err)
+	}
+	created, ok := rooms.Get("room-match-1")
+	if !ok {
+		t.Fatal("room room-match-1 not created")
+	}
+	// 四发命中把目标打至 0 血；每发之间等待冷却，避免使用测试私有时钟。
+	for seq := uint64(1); seq <= 4; seq++ {
+		if err := created.ApplyInput("p1", protocol.InputCmd{Seq: seq, Fire: true}); err != nil {
+			t.Fatalf("ApplyInput(seq=%d) error = %v", seq, err)
+		}
+		if seq < 4 {
+			time.Sleep(210 * time.Millisecond)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(store.Saved()) >= 1 && findGameResult(t, peers["p1"].Frames()) != nil && findGameResult(t, peers["p2"].Frames()) != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	saved := store.Saved()
+	if len(saved) != 1 {
+		t.Fatalf("saved results = %d, want 1", len(saved))
+	}
+	if saved[0].RoomID != "room-match-1" || saved[0].RequestID != "result-room-match-1" || saved[0].WinnerID != "p1" {
+		t.Fatalf("saved result = %+v, want room-match-1/result-room-match-1 winner p1", saved[0])
+	}
+	for _, id := range []string{"p1", "p2"} {
+		got := findGameResult(t, peers[id].Frames())
+		if got == nil {
+			t.Fatalf("GameResult not received by %s", id)
+		}
+		if got.RequestID != saved[0].RequestID {
+			t.Fatalf("GameResult[%s].RequestID = %q, want %q", id, got.RequestID, saved[0].RequestID)
+		}
+		if state := m.StateOf(id); state != lobby.Lobby {
+			t.Fatalf("state[%s] = %s, want Lobby after settlement", id, state)
 		}
 	}
 }

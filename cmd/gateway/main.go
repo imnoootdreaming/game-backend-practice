@@ -9,6 +9,7 @@ import (
 	"net/http"  // HTTP 服务器与路由
 	"os"        // 访问标准输出、退出程序
 	"os/signal" // 监听操作系统信号（Ctrl+C 等）
+	"sort"      // 结算广播时按玩家 ID 排序，保证顺序稳定
 	"syscall"   // 定义 SIGINT / SIGTERM 等信号常量
 	"time"      // 由 tickHz 计算 ticker 间隔
 
@@ -20,6 +21,7 @@ import (
 	"game-backend-practice/internal/protocol" // 消息定义与编解码
 	"game-backend-practice/internal/room"     // 1.7 的房间注册表
 	"game-backend-practice/internal/session"  // 1.3 的 token 与会话表
+	"game-backend-practice/internal/storage"  // 1.8 的战绩持久化
 	"game-backend-practice/internal/ws"       // 1.4 的 WebSocket 接入层
 )
 
@@ -72,8 +74,64 @@ func broadcastSnapshot(registry *ws.Registry, snap *protocol.Snapshot) error {
 	return nil
 }
 
+// resultPlayerIDs 返回战绩中按 ID 排序的玩家列表，保证广播与状态流转顺序稳定。
+func resultPlayerIDs(result *protocol.GameResult) []string {
+	ids := make([]string, 0, len(result.Scores))
+	for id := range result.Scores {
+		ids = append(ids, id)
+	}
+	// map 遍历顺序不稳定，排序后再广播，避免不同玩家看到不同顺序。
+	sort.Strings(ids)
+	return ids
+}
+
+// broadcastGameResult 把结算帧发给本局在线玩家；掉线玩家跳过，重连恢复属于 2.1。
+func broadcastGameResult(registry *ws.Registry, result *protocol.GameResult) error {
+	frame, err := protocol.Encode(result)
+	if err != nil {
+		return err
+	}
+	for _, playerID := range resultPlayerIDs(result) {
+		peer, ok := registry.Get(playerID)
+		if !ok {
+			continue
+		}
+		sender, ok := peer.(messageSender)
+		if !ok {
+			continue
+		}
+		if err := sender.Send(websocket.BinaryMessage, frame); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// settleResult 保存战绩、广播结算消息，并把本局玩家从结算中带回大厅。
+func settleResult(manager *lobby.Manager, registry *ws.Registry, store storage.Store, result *protocol.GameResult) {
+	playerIDs := resultPlayerIDs(result)
+	// 离线玩家可能不能推进状态，但不能阻断整局战绩落库与广播。
+	for _, playerID := range playerIDs {
+		if err := manager.Settle(playerID); err != nil {
+			slog.Warn("settle state failed", "player", playerID, "err", err)
+		}
+	}
+	if err := store.Save(context.Background(), *result); err != nil {
+		slog.Error("save game result failed", "room", result.RoomID, "err", err)
+		return
+	}
+	if err := broadcastGameResult(registry, result); err != nil {
+		slog.Error("broadcast game result failed", "room", result.RoomID, "err", err)
+	}
+	for _, playerID := range playerIDs {
+		if err := manager.FinishSettle(playerID); err != nil {
+			slog.Warn("finish settle failed", "player", playerID, "err", err)
+		}
+	}
+}
+
 // onMatched 把一次匹配结果转换成房间创建、tick 启动、快照广播、状态流转与两条消息下发。
-func onMatched(ctx context.Context, manager *lobby.Manager, registry *ws.Registry, rooms *room.Manager, tickHz int) func(match.Result) error {
+func onMatched(ctx context.Context, manager *lobby.Manager, registry *ws.Registry, rooms *room.Manager, store storage.Store, tickHz int) func(match.Result) error {
 	return func(r match.Result) error {
 		if tickHz <= 0 {
 			return errors.New("room: tick hz must be positive")
@@ -89,6 +147,10 @@ func onMatched(ctx context.Context, manager *lobby.Manager, registry *ws.Registr
 			if err := broadcastSnapshot(registry, s); err != nil {
 				slog.Error("broadcast snapshot failed", "room", roomID, "err", err)
 			}
+		})
+		// room 保证只回调一次结算，这里负责落库、广播与大厅状态收尾。
+		created.SetResultSink(func(result *protocol.GameResult) {
+			settleResult(manager, registry, store, result)
 		})
 		// 成局即启动权威时钟；ctx 取消时房间 ticker 随之停止。
 		go func() {
@@ -151,6 +213,18 @@ func main() {
 	// 设置为全局默认 logger，后面所有 slog.Info/Error 都按这个级别输出
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: &levelVar})))
 
+	// 1.8 战绩存储：先打开 SQLite 文件，成局回调才能在对局结束时落库。
+	resultStore, err := storage.NewSQLiteStore(cfg.Storage.SQLitePath)
+	if err != nil {
+		slog.Error("create result store failed", "path", cfg.Storage.SQLitePath, "err", err)
+		os.Exit(1)
+	}
+	defer func() {
+		if err := resultStore.Close(); err != nil {
+			slog.Error("close result store failed", "err", err)
+		}
+	}()
+
 	// 会话管理器 : 玩家账号登录成功后拿到登录态票据。后续进大厅、重连、进房间都要证明“我是这个玩家”
 	sessions, err := session.NewManager([]byte(cfg.Session.Secret), cfg.Session.TokenTTL)
 	if err != nil {
@@ -176,7 +250,7 @@ func main() {
 	matchCtx, cancelMatch := context.WithCancel(context.Background())
 	// 兜底 defer : main 返回时执行上下文取消 => 内部会关闭一个叫 Done() 的通道，所有持有 matchCtx 并在 select 里监听 <-ctx.Done() 的地方都会立刻被唤醒
 	defer cancelMatch()
-	matcher, err := newMatcher(cfg, matchQueue, onMatched(matchCtx, lobbyManager, wsServer.Registry(), roomManager, cfg.Game.TickHz))
+	matcher, err := newMatcher(cfg, matchQueue, onMatched(matchCtx, lobbyManager, wsServer.Registry(), roomManager, resultStore, cfg.Game.TickHz))
 	if err != nil {
 		slog.Error("create matcher failed", "err", err)
 		os.Exit(1)

@@ -34,6 +34,8 @@ go run ./cmd/gateway -config configs/config.yaml
 | `log.level` | 日志级别（debug/info/warn/error） | `info` |
 | `game.tick_hz` | 战斗逻辑每秒 tick 次数 | `20` |
 | `game.team_size` | 匹配满员人数 | `4` |
+| `storage.driver` | 战绩存储驱动 | `sqlite` |
+| `storage.sqlite_path` | SQLite 战绩库文件路径 | `data/game-results.db` |
 
 缺失字段自动使用默认值；字段非法时服务拒绝启动（配置加载层已有单元测试覆盖）。
 
@@ -42,6 +44,8 @@ go run ./cmd/gateway -config configs/config.yaml
 ```text
 cmd/gateway/      单体入口（阶段 1）；阶段 3 拆出多个服务
 internal/config/  YAML 配置加载与校验
+internal/room/    房间、权威 tick 与结算战绩生成
+internal/storage/ SQLite 战绩持久化
 configs/          配置文件
 ```
 

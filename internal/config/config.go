@@ -13,13 +13,14 @@ import (
 	"game-backend-practice/internal/match" // 把配置转换成匹配器参数
 )
 
-// Config 是配置的根结构，对应 config.yaml 的 server / log / game / match / session 五块。
+// Config 是配置的根结构，对应 config.yaml 的 server / log / game / match / session / storage 六块。
 type Config struct {
 	Server  ServerConfig  `yaml:"server"`  // 服务器监听与超时设置
 	Log     LogConfig     `yaml:"log"`     // 日志设置
 	Game    GameConfig    `yaml:"game"`    // 游戏逻辑参数
 	Match   MatchConfig   `yaml:"match"`   // 匹配器参数
 	Session SessionConfig `yaml:"session"` // token 签发与会话有效期
+	Storage StorageConfig `yaml:"storage"` // 战绩持久化设置
 }
 
 // ServerConfig 描述 HTTP 服务的监听地址和各种超时
@@ -66,6 +67,12 @@ type SessionConfig struct {
 	TokenTTL time.Duration `yaml:"token_ttl"` // token 有效期
 }
 
+// StorageConfig 描述战绩持久化方式；阶段 1 只支持本地 SQLite 文件。
+type StorageConfig struct {
+	Driver     string `yaml:"driver"`      // 存储驱动名，当前仅支持 sqlite
+	SQLitePath string `yaml:"sqlite_path"` // SQLite 数据库文件路径
+}
+
 // Load 读取配置文件并做三层处理：
 // 1. 读文件；2. 先填默认值，再用文件内容覆盖；3. 校验合法性
 // 任何一步失败都返回错误，调用方据此决定"拒绝启动"。
@@ -103,6 +110,7 @@ func defaults() Config {
 			RoomSizes:         []int{2, 4, 10},
 		},
 		Session: SessionConfig{Secret: "dev-only-change-me", TokenTTL: 30 * time.Minute},
+		Storage: StorageConfig{Driver: "sqlite", SQLitePath: "data/game-results.db"},
 	}
 }
 
@@ -155,6 +163,13 @@ func (c *Config) validate() error {
 	}
 	if c.Session.TokenTTL <= 0 {
 		return errors.New("session.token_ttl must be positive")
+	}
+	// 阶段 1 只接 SQLite，提前拒绝其他驱动，避免启动时才因未知存储失败。
+	if strings.ToLower(c.Storage.Driver) != "sqlite" {
+		return fmt.Errorf("storage.driver %q must be sqlite", c.Storage.Driver)
+	}
+	if strings.TrimSpace(c.Storage.SQLitePath) == "" {
+		return errors.New("storage.sqlite_path must not be empty")
 	}
 	return nil
 }

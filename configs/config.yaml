@@ -25,3 +25,8 @@ match:
 session:
   secret: "dev-only-change-me"  # token 签名密钥，部署时必须替换
   token_ttl: 30m                 # token 有效期
+
+# 战绩持久化设置
+storage:
+  driver: "sqlite"               # 阶段 1 只支持本地 SQLite
+  sqlite_path: "data/game-results.db" # 战绩数据库文件路径，父目录会自动创建
