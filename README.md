@@ -6,14 +6,23 @@
 
 - Go 1.27（与 `go.mod` 一致）
 - Git
+- CGO 编译器（SQLite 驱动 `go-sqlite3` 需要；Windows 下 `make e2e` 使用 `RACE_CC` 指定的 gcc）
 
 ## 快速开始
 
 ```bash
 go mod tidy          # 首次运行：下载依赖并生成 go.sum
 make test            # 运行全部单元测试
+make e2e             # 启动临时 gateway，驱动 4 个客户端完成一局并校验战绩
 make run             # 启动 gateway，默认读取 configs/config.yaml
 curl localhost:8080/healthz
+curl -X POST localhost:8080/login -d '{"nickname":"bot-1"}'  # 登录拿 token
+```
+
+`make e2e` 等价于：
+
+```bash
+go run ./cmd/bench -players 4 -cc "<gcc 可执行文件路径>"
 ```
 
 也可指定配置文件：
@@ -43,10 +52,12 @@ go run ./cmd/gateway -config configs/config.yaml
 
 ```text
 cmd/gateway/      单体入口（阶段 1）；阶段 3 拆出多个服务
+cmd/bench/        CLI 验证客户端与四人端到端联调脚本
 internal/config/  YAML 配置加载与校验
 internal/room/    房间、权威 tick 与结算战绩生成
 internal/storage/ SQLite 战绩持久化
 configs/          配置文件
+docs/sequence.md  阶段 1 消息时序图
 ```
 
 完整目标目录见实践计划文档。

@@ -2,16 +2,17 @@
 package main
 
 import (
-	"context"   // 带超时地控制"优雅关闭"最多等多久
-	"errors"    // 判断错误是不是 http.ErrServerClosed（服务正常关闭）
-	"flag"      // 解析命令行参数，例如 -config
-	"log/slog"  // Go 1.21+ 内置的结构化日志库，日志会带 key=value 字段
-	"net/http"  // HTTP 服务器与路由
-	"os"        // 访问标准输出、退出程序
-	"os/signal" // 监听操作系统信号（Ctrl+C 等）
-	"sort"      // 结算广播时按玩家 ID 排序，保证顺序稳定
-	"syscall"   // 定义 SIGINT / SIGTERM 等信号常量
-	"time"      // 由 tickHz 计算 ticker 间隔
+	"context"       // 带超时地控制"优雅关闭"最多等多久
+	"encoding/json" // HTTP 登录请求/响应的 JSON 编解码
+	"errors"        // 判断错误是不是 http.ErrServerClosed（服务正常关闭）
+	"flag"          // 解析命令行参数，例如 -config
+	"log/slog"      // Go 1.21+ 内置的结构化日志库，日志会带 key=value 字段
+	"net/http"      // HTTP 服务器与路由
+	"os"            // 访问标准输出、退出程序
+	"os/signal"     // 监听操作系统信号（Ctrl+C 等）
+	"sort"          // 结算广播时按玩家 ID 排序，保证顺序稳定
+	"syscall"       // 定义 SIGINT / SIGTERM 等信号常量
+	"time"          // 由 tickHz 计算 ticker 间隔
 
 	"github.com/gorilla/websocket" // WebSocket 消息类型常量（二进制业务帧）
 
@@ -27,17 +28,46 @@ import (
 
 // newHandler 创建 HTTP 请求路由器。
 // 单独抽成函数，是为了让测试能直接调用它，而不用真的启动一个服务器。
-func newHandler(wsServer *ws.Server) http.Handler {
-	mux := http.NewServeMux()
+func newHandler(wsServer *ws.Server, sessions *session.Manager, lobbyManager *lobby.Manager) http.Handler {
+	mux := http.NewServeMux() // 创建 mux 路由表
+	// 整体流程 :
+	// 	CLI 先走 HTTP 登录拿到 token
+	// 再用 token 连 /ws (player_id 留空时由服务端生成)
+	// HandleFunc 向路由表中新增规则
+	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.LoginReq                                    // req : 用于接收客户端发送的 JSON
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil { // json.NewDecoder(r.Body) : 创建 JSON 解码器从请求体 r.Body 读取数据以填入 req
+			http.Error(w, "invalid login request", http.StatusBadRequest)
+			return
+		}
+		sess, err := sessions.Login(req.PlayerID) // 调用会话管理器登录
+		if err != nil {
+			slog.Error("http login failed", "err", err)
+			http.Error(w, "login failed", http.StatusInternalServerError)
+			return
+		}
+		if err := lobbyManager.Login(sess.PlayerID); err != nil { // 把刚登录的玩家登记进大厅状态机
+			slog.Error("lobby login after HTTP login failed", "player", sess.PlayerID, "err", err)
+			http.Error(w, "login failed", http.StatusInternalServerError)
+			return
+		}
+		// 把登陆结果写回客户端
+		w.Header().Set("Content-Type", "application/json") // 设置响应头 Content-Type: application/json
+		_ = json.NewEncoder(w).Encode(protocol.LoginResp{  // 创建一个 JSON 编码器，直接把数据编码后写进 w
+			Code:      0,
+			PlayerID:  sess.PlayerID,
+			Token:     sess.Token,
+			ExpiresAt: sess.ExpiresAt.Unix(),
+		})
+	})
 	// Go 1.22+ 支持 "GET /healthz" 这种带 HTTP 方法的路由写法：
 	// 只有 GET 请求会命中，POST 等其他方法会自动返回 405（方法不允许）。
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		// 返回一个最简单的健康检查响应：服务还活着
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		_, _ = w.Write([]byte(`{"status":"ok"}`)) // 写响应体
 	})
-	// WebSocket 升级请求走 1.4 接入层；鉴权、注册表、心跳都封装在 ws.Server 里
-	mux.Handle("GET /ws", wsServer)
+	mux.Handle("GET /ws", wsServer) // HTTP 协议升级为 WebSocket 协议
 	return mux
 }
 
@@ -263,16 +293,18 @@ func main() {
 		}
 	}()
 
-	// 组装 HTTP 服务器：监听地址、路由、请求头超时都来自配置文件
+	// 组装 HTTP 服务器
+	// 监听地址、路由、请求头超时都来自配置文件 config.go
 	srv := &http.Server{
 		Addr:              cfg.Server.Addr,
-		Handler:           newHandler(wsServer),
+		Handler:           newHandler(wsServer, sessions, lobbyManager),
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout,
 	}
 
 	// 用 goroutine 启动服务器，主 goroutine 继续往下走，去等待退出信号
 	go func() {
 		slog.Info("gateway listening", "addr", cfg.Server.Addr)
+		// 监听端口并启动 HTTP 服务
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			// ErrServerClosed 是我们主动关闭服务，不算错误；其他错误才记录
 			slog.Error("server error", "err", err)

@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -184,4 +185,50 @@ func TestHeartbeatTimeoutClosesConnection(t *testing.T) {
 		t.Fatal("connection still readable after heartbeat timeout")
 	}
 	waitFor(t, func() bool { return srv.Registry().Len() == 0 })
+}
+
+// TestServerSendsBusinessFrameToRealClient 验证写泵用数据帧而非控制帧下发业务消息。
+func TestServerSendsBusinessFrameToRealClient(t *testing.T) {
+	lobbyHandler := HandlerFunc(func(_ context.Context, c *Conn, msg protocol.Message) error {
+		if msg.Type() != protocol.TypeLoginReq {
+			return nil
+		}
+		frame, err := protocol.Encode(&protocol.LoginResp{Code: 0, PlayerID: c.ID()})
+		if err != nil {
+			return err
+		}
+		return c.Send(websocket.BinaryMessage, frame)
+	})
+	srv, mgr := newTestServer(t, NewRouter(lobbyHandler, nil))
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	c := dialWS(t, loginURL(t, mgr, ts.URL, "p1"))
+	defer c.Close()
+	waitFor(t, func() bool { return srv.Registry().Len() == 1 })
+
+	frame, err := protocol.Encode(&protocol.LoginReq{PlayerID: "p1", Nickname: "tester"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+		t.Fatalf("write login request: %v", err)
+	}
+
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	kind, data, err := c.ReadMessage()
+	if err != nil {
+		t.Fatalf("read business frame from real client: %v", err)
+	}
+	if kind != websocket.BinaryMessage {
+		t.Fatalf("frame kind = %d, want binary", kind)
+	}
+	msg, err := protocol.Decode(data)
+	if err != nil {
+		t.Fatalf("decode server frame: %v", err)
+	}
+	resp, ok := msg.(*protocol.LoginResp)
+	if !ok || resp.PlayerID != "p1" {
+		t.Fatalf("server frame = %+v, want LoginResp for p1", msg)
+	}
 }

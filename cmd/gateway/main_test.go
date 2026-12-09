@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest" // 测试专用：在内存里模拟 HTTP 请求和响应，不用真开端口
 	"net/url"
@@ -25,13 +26,17 @@ import (
 func wsURL(base string) string { return "ws" + strings.TrimPrefix(base, "http") }
 
 // newTestWSServer 给 gateway 测试构造一个带会话管理器的 WebSocket 服务
-func newTestWSServer(t *testing.T) (*ws.Server, *session.Manager) {
+func newTestWSServer(t *testing.T) (*ws.Server, *session.Manager, *lobby.Manager) {
 	t.Helper()
 	mgr, err := session.NewManager([]byte("gateway-test-secret"), time.Hour)
 	if err != nil {
 		t.Fatalf("session.NewManager() error = %v", err)
 	}
-	return ws.NewServer(mgr, ws.NewRouter(nil, nil)), mgr
+	lobbyManager, err := lobby.NewManager(4)
+	if err != nil {
+		t.Fatalf("lobby.NewManager() error = %v", err)
+	}
+	return ws.NewServer(mgr, ws.NewRouter(nil, nil)), mgr, lobbyManager
 }
 
 // TestHealthzOK 验证：GET /healthz 返回 200、JSON 头、{"status":"ok"} 响应体
@@ -39,8 +44,8 @@ func TestHealthzOK(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	w := httptest.NewRecorder() // 记录处理器写出的状态码、响应头和响应体
 
-	srv, _ := newTestWSServer(t)
-	newHandler(srv).ServeHTTP(w, req)
+	srv, mgr, lobbyManager := newTestWSServer(t)
+	newHandler(srv, mgr, lobbyManager).ServeHTTP(w, req)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", w.Code)
@@ -58,9 +63,46 @@ func TestHealthzRejectsPost(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/healthz", nil)
 	w := httptest.NewRecorder()
 
-	srv, _ := newTestWSServer(t)
-	newHandler(srv).ServeHTTP(w, req)
+	srv, mgr, lobbyManager := newTestWSServer(t)
+	newHandler(srv, mgr, lobbyManager).ServeHTTP(w, req)
 
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", w.Code)
+	}
+}
+
+// TestHTTPLoginIssuesToken 验证：CLI 可以通过 HTTP 登录拿到 playerID 与 token。
+func TestHTTPLoginIssuesToken(t *testing.T) {
+	srv, mgr, lobbyManager := newTestWSServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(`{"player_id":"","nickname":"bot-1"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	newHandler(srv, mgr, lobbyManager).ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body = %s", w.Code, w.Body.String())
+	}
+	var resp protocol.LoginResp
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode login response: %v", err)
+	}
+	if resp.Code != 0 || resp.Token == "" || resp.PlayerID == "" || resp.ExpiresAt <= time.Now().Unix() {
+		t.Fatalf("login response = %+v, want code=0 with token and future expiry", resp)
+	}
+	if _, err := mgr.Authenticate(resp.Token, resp.PlayerID); err != nil {
+		t.Fatalf("issued token cannot authenticate: %v", err)
+	}
+	if state := lobbyManager.StateOf(resp.PlayerID); state != lobby.Lobby {
+		t.Fatalf("lobby state = %s, want Lobby after HTTP login", state)
+	}
+}
+
+// TestHTTPLoginRejectsGet 验证错误路径：登录接口只接受 POST。
+func TestHTTPLoginRejectsGet(t *testing.T) {
+	srv, mgr, lobbyManager := newTestWSServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/login", nil)
+	w := httptest.NewRecorder()
+	newHandler(srv, mgr, lobbyManager).ServeHTTP(w, req)
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want 405", w.Code)
 	}
@@ -68,8 +110,8 @@ func TestHealthzRejectsPost(t *testing.T) {
 
 // TestWebSocketEndpointRegistered 验证：gateway 的 /ws 路由存在，并复用 ws.Server 的鉴权与注册逻辑
 func TestWebSocketEndpointRegistered(t *testing.T) {
-	srv, mgr := newTestWSServer(t)
-	ts := httptest.NewServer(newHandler(srv))
+	srv, mgr, lobbyManager := newTestWSServer(t)
+	ts := httptest.NewServer(newHandler(srv, mgr, lobbyManager))
 	defer ts.Close()
 
 	t.Run("rejects missing token", func(t *testing.T) {

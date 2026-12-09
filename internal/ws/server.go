@@ -231,7 +231,17 @@ func (c *Conn) writePump() {
 				return
 			}
 		case out := <-c.send:
-			if err := c.ws.WriteControl(out.kind, out.data, time.Now().Add(writeWait)); err != nil {
+			var err error
+			// 业务帧（文本/二进制）必须走 WriteMessage；WriteControl 只接受 Close/Ping/Pong。
+			switch out.kind {
+			case websocket.TextMessage, websocket.BinaryMessage:
+				err = c.ws.WriteMessage(out.kind, out.data)
+			case websocket.CloseMessage, websocket.PingMessage, websocket.PongMessage:
+				err = c.ws.WriteControl(out.kind, out.data, time.Now().Add(writeWait))
+			default:
+				continue
+			}
+			if err != nil {
 				_ = c.Close()
 				return
 			}

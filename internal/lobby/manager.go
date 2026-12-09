@@ -48,7 +48,7 @@ func (m *Manager) Login(playerID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current := m.players[playerID]
-	if current != Offline {
+	if current != Offline { // 防止非 Offline 状态切换到 Lobby
 		return fmt.Errorf("lobby: player %q already logged in (state %s)", playerID, current)
 	}
 	m.players[playerID] = Lobby

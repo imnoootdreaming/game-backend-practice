@@ -20,6 +20,8 @@ race:
 tidy:
 	go mod tidy
 
-# 端到端测试：先跑单测（依赖 test 目标），目前到阶段 1.9 才会真正实现
+# 端到端测试：先跑单测，再启动临时 gateway 并驱动 4 个客户端完成一局
+e2e: export CGO_ENABLED = 1
+e2e: export CC = $(RACE_CC)
 e2e: test
-	@echo "e2e: phase 1.9 实现后接入（4 客户端完整对局）"
+	go run ./cmd/bench -players 4 -cc $(CC)
